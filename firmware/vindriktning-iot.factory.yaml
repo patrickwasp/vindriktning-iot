@@ -1,0 +1,44 @@
+# What ships on a new board: vindriktning-iot.yaml plus first-time setup over
+# Bluetooth or USB, and updates that Home Assistant offers for every release.
+#
+#   python3 -m venv .venv && .venv/bin/pip install esphome==2026.12.2
+#   .venv/bin/esphome run vindriktning-iot.factory.yaml --device /dev/ttyACM0
+
+packages:
+  core: !include vindriktning-iot.yaml
+
+esphome:
+  project:
+    name: patrickwasp.vindriktning-iot
+    version: dev  # the release workflow puts the release's version here
+
+esp32:
+  partitions: partitions.csv  # more room for updates
+
+# Where ESPHome Device Builder gets the configuration when someone takes control
+dashboard_import:
+  package_import_url: github://patrickwasp/vindriktning-iot/firmware/vindriktning-iot.yaml@main
+
+improv_ble:
+  id: improv_bluetooth
+  authorizer: none  # no button can be reached once the board is in its case
+
+improv_serial:
+
+http_request:
+  id: http_client
+
+ota:
+  - platform: http_request
+    id: ota_http_request
+
+update:
+  - platform: http_request
+    id: firmware_update
+    name: Firmware
+    source: https://patrickwasp.github.io/vindriktning-iot/firmware/manifest.json
+
+# Forgets Wi-Fi and the encryption key, for when a board moves to another home:
+# unplug it and plug it back in five times, leaving less than 10 s in between
+factory_reset:
+  resets_required: 5

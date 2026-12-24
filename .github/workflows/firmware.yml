@@ -1,0 +1,77 @@
+# Pull requests: build the firmware.
+# Run by hand on main: build a release and offer it to every board as an update.
+name: Firmware
+
+on:
+  pull_request:
+    paths:
+      - firmware/**
+      - .github/workflows/firmware.yml
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Version number, such as 1.0.0
+        required: true
+      summary:
+        description: What changed, in a sentence (shown in Home Assistant)
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  factory:
+    name: Factory firmware
+    uses: esphome/workflows/.github/workflows/build.yml@d15f17137d75eb3dd525f0d06ba531f93687bffc  # 2026.12.3
+    with:
+      files: firmware/vindriktning-iot.factory.yaml
+      esphome-version: 2026.12.2
+      release-version: ${{ inputs.version }}
+      release-summary: ${{ inputs.summary }}
+      release-url: ${{ inputs.version && format('https://github.com/{0}/releases/tag/{1}', github.repository, inputs.version) || '' }}
+
+  # The configuration people get when they take control has to build by itself
+  adoptable:
+    name: Adoptable firmware
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: esphome/build-action@v8.2.0
+        with:
+          yaml-file: firmware/vindriktning-iot.yaml
+          version: 2026.12.2
+
+  publish:
+    name: Publish release
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    needs: [factory, adoptable]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write  # create the release
+      pages: write     # publish the site the boards check for updates
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.pages.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          name: vindriktning-iot
+          path: build
+      - name: Add the firmware to the site
+        run: |
+          mkdir web/firmware
+          cp build/vindriktning-iot/*/* web/firmware/
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+          SUMMARY: ${{ inputs.summary }}
+        run: gh release create "$VERSION" web/firmware/*.bin --target "$GITHUB_SHA" --title "$VERSION" --notes "$SUMMARY"
+      - uses: actions/configure-pages@v6.0.0
+      - uses: actions/upload-pages-artifact@v5.0.1
+        with:
+          path: web
+      - id: pages
+        uses: actions/deploy-pages@v5.0.1

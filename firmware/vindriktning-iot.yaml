@@ -1,12 +1,13 @@
-# ESPHome firmware for the vindriktning-iot PCB (ESP32-C6-MINI-1-N4).
+# ESPHome configuration for the vindriktning-iot PCB (ESP32-C6-MINI-1-N4).
 #
-#   python3 -m venv .venv && .venv/bin/pip install esphome==2026.12.2
-#   .venv/bin/esphome run vindriktning-iot.yaml --device /dev/ttyACM0
+# This is the part you get when you take control of a board in ESPHome Device
+# Builder. New boards ship with vindriktning-iot.factory.yaml, which adds the
+# first-time setup and the automatic updates.
 #
-# No secrets in here: set Wi-Fi over USB with Improv (https://web.esphome.io),
-# and Home Assistant provisions the API encryption key when it adopts the device.
+# No secrets in here: Wi-Fi is set from a phone or Home Assistant, and Home
+# Assistant sets the API encryption key the first time it connects.
 #
-# The PM2.5 sensor is left out: Q2 on this PCB revision ties GPIO15 (TX2) to
+# The PM2.5 sensor is left out: Q2 on the first PCB revision ties GPIO15 (TX2) to
 # GPIO14 (RX2) instead of level-shifting them to the sensor on J1.
 
 esphome:
@@ -30,14 +31,21 @@ esp32:
 logger:
   hardware_uart: USB_SERIAL_JTAG
 
-wifi:
-
-improv_serial:
-
 api:
   encryption: {}
 
+ota:
+  - platform: esphome
+    id: ota_esphome
+
+# With no Wi-Fi to join, the board opens its own network with a setup page
+wifi:
+  ap: {}
+
+captive_portal:
+
 i2c:
+  id: i2c_bus
   sda: GPIO19
   scl: GPIO18
   frequency: 50kHz  # Sensirion recommends 50 kHz or less for the SCD30
@@ -45,16 +53,21 @@ i2c:
 
 sensor:
   - platform: scd30
+    id: scd30_sensor
     co2:
+      id: co2
       name: CO2
     temperature:
+      id: temperature
       name: Temperature
     humidity:
+      id: humidity
       name: Humidity
     update_interval: 30s
 
   # Phototransistor to ground with a 10k pull-up: more light, lower voltage.
   - platform: adc
+    id: ambient_light
     pin: GPIO4
     name: Ambient light
     attenuation: 12db
@@ -150,11 +163,12 @@ output:
     id: fan_output
     pin: GPIO20
 
-# On/off only: R3/R4 give the fan MOSFET a weak, slow gate drive (about 1.65 V).
-# The fan's red wire must be on the FAN1 pin marked 5V. On the first board the plug
-# had it the other way round, and the fan only ran once its two wires were swapped.
+# On/off only: on the first PCB revision R3/R4 give the fan MOSFET a weak, slow gate
+# drive (about 1.65 V). The fan's red wire must be on the FAN1 pin marked 5V, which
+# on that revision means swapping the two wires in the fan's plug.
 fan:
   - platform: binary
+    id: case_fan
     name: Fan
     output: fan_output
     restore_mode: RESTORE_DEFAULT_OFF
