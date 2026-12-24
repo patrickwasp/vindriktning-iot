@@ -1,0 +1,160 @@
+# ESPHome firmware for the vindriktning-iot PCB (ESP32-C6-MINI-1-N4).
+#
+#   python3 -m venv .venv && .venv/bin/pip install esphome==2026.12.2
+#   .venv/bin/esphome run vindriktning-iot.yaml --device /dev/ttyACM0
+#
+# No secrets in here: set Wi-Fi over USB with Improv (https://web.esphome.io),
+# and Home Assistant provisions the API encryption key when it adopts the device.
+#
+# The PM2.5 sensor is left out: Q2 on this PCB revision ties GPIO15 (TX2) to
+# GPIO14 (RX2) instead of level-shifting them to the sensor on J1.
+
+esphome:
+  name: vindriktning-iot
+  friendly_name: Vindriktning
+  name_add_mac_suffix: true  # one config for every board
+  min_version: 2026.12.2
+  includes:
+    - <esp_system.h>
+  on_boot:
+    priority: -100  # once the LEDs and Wi-Fi are set up
+    then:
+      - script.execute: startup_lights
+
+esp32:
+  variant: ESP32C6
+  flash_size: 4MB
+  framework:
+    type: esp-idf
+
+logger:
+  hardware_uart: USB_SERIAL_JTAG
+
+wifi:
+
+improv_serial:
+
+api:
+  encryption: {}
+
+i2c:
+  sda: GPIO19
+  scl: GPIO18
+  frequency: 50kHz  # Sensirion recommends 50 kHz or less for the SCD30
+  timeout: 13ms     # the most the ESP32-C6 allows; the SCD30 stretches the clock
+
+sensor:
+  - platform: scd30
+    co2:
+      name: CO2
+    temperature:
+      name: Temperature
+    humidity:
+      name: Humidity
+    update_interval: 30s
+
+  # Phototransistor to ground with a 10k pull-up: more light, lower voltage.
+  - platform: adc
+    pin: GPIO4
+    name: Ambient light
+    attenuation: 12db
+    samples: 16
+    update_interval: 10s
+    unit_of_measurement: "%"
+    device_class: ""
+    accuracy_decimals: 0
+    filters:
+      - lambda: return (3.3f - x) / 3.3f * 100.0f;
+      - clamp:
+          min_value: 0
+          max_value: 100
+
+light:
+  - platform: esp32_rmt_led_strip
+    id: leds
+    name: LEDs
+    pin: GPIO5
+    num_leds: 4
+    chipset: WS2812
+    channel_colors: GRB
+    restore_mode: RESTORE_DEFAULT_OFF
+
+# Sign of life: a green sweep from the USB end up when it gets power, then a slow
+# blue pulse until Wi-Fi is set up. Nothing here is saved, so the LEDs go back to
+# the state they had before.
+globals:
+  - id: leds_before
+    type: light::LightColorValues
+
+script:
+  - id: startup_lights
+    then:
+      - lambda: id(leds_before) = id(leds).remote_values;
+      - if:
+          condition:
+            # Not after ESPHome's own restarts, such as when Home Assistant is away
+            lambda: |-
+              const auto reason = esp_reset_reason();
+              return reason == ESP_RST_POWERON || reason == ESP_RST_USB;
+          then:
+            - lambda: |-
+                // On but black, so each LED can then be lit by itself
+                auto call = id(leds).turn_on();
+                call.set_brightness(0.7f);
+                call.set_color_brightness(0.0f);
+                call.set_transition_length(0);
+                call.set_save(false);
+                call.perform();
+            - delay: 100ms
+            - repeat:
+                count: 4
+                then:
+                  - light.addressable_set:
+                      id: leds
+                      range_from: !lambda return iteration;
+                      range_to: !lambda return iteration;
+                      color_brightness: 100%
+                      red: 0%
+                      green: 100%
+                      blue: 0%
+                  - delay: 200ms
+            - delay: 600ms
+      - while:
+          condition:
+            lambda: return !wifi::global_wifi_component->has_sta();
+          then:
+            - lambda: |-
+                static bool bright = false;
+                bright = !bright;
+                auto call = id(leds).turn_on();
+                call.set_rgb(0, 0, 1);
+                call.set_color_brightness(1.0f);
+                call.set_brightness(bright ? 0.7f : 0.25f);
+                call.set_transition_length(1500);
+                call.set_save(false);
+                call.perform();
+            - delay: 1600ms
+      - lambda: |-
+          const auto &before = id(leds_before);
+          auto call = id(leds).make_call();
+          call.set_state(before.is_on());
+          call.set_brightness(before.get_brightness());
+          call.set_color_brightness(before.get_color_brightness());
+          call.set_rgb(before.get_red(), before.get_green(), before.get_blue());
+          call.set_transition_length(500);
+          call.set_save(false);
+          call.perform();
+
+output:
+  - platform: gpio
+    id: fan_output
+    pin: GPIO20
+
+# On/off only: R3/R4 give the fan MOSFET a weak, slow gate drive (about 1.65 V).
+# The fan's red wire must be on the FAN1 pin marked 5V. On the first board the plug
+# had it the other way round, and the fan only ran once its two wires were swapped.
+fan:
+  - platform: binary
+    name: Fan
+    output: fan_output
+    restore_mode: RESTORE_DEFAULT_OFF
