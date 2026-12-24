@@ -1,0 +1,7 @@
+# ESPHome's default layout keeps 448 KB for settings. This keeps 192 KB, so that
+# updates have 1.875 MB to fit in. It can only be changed over USB.
+otadata,  data, ota,   , 0x2000,
+phy_init, data, phy,   , 0x1000,
+app0,     app,  ota_0, , 0x1E0000,
+app1,     app,  ota_1, , 0x1E0000,
+nvs,      data, nvs,   , 0x30000,
