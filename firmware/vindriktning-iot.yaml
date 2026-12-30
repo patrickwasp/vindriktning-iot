@@ -56,6 +56,7 @@ uart:
 sensor:
   - platform: scd30
     id: scd30_sensor
+    temperature_offset: 7.0  # the board warms its own sensor
     co2:
       id: co2
       name: CO2
@@ -102,7 +103,7 @@ sensor:
     name: Ambient light
     attenuation: 12db
     samples: 16
-    update_interval: 10s
+    update_interval: never  # read below, with the lights out
     unit_of_measurement: "%"
     device_class: ""
     accuracy_decimals: 0
@@ -129,6 +130,10 @@ globals:
   - id: air_level  # 0 no reading yet, 1 good, 2 fair, 3 poor, 4 bad
     type: int
     initial_value: "0"
+  - id: light_sensor_works  # not every board has one, and without it any room looks dark
+    type: bool
+    restore_value: true
+    initial_value: "false"
 
 # Air quality score: 100 is clean, 0 is as bad as it gets. Each reading gets its own
 # score and the worst one counts, as in outdoor air quality indexes: an average would
@@ -140,7 +145,7 @@ globals:
 #   Humidity  30-50% is Health Canada's range. Dry air alone never gets past yellow and
 #             damp air never past orange, since neither is urgent.
 #
-# Temperature is left out: the board warms its own sensor.
+# Temperature is left out: what is comfortable is up to you.
 interval:
   - interval: 5s
     then:
@@ -197,6 +202,31 @@ interval:
           if (id(air_rating).state != RATINGS[level]) id(air_rating).publish_state(RATINGS[level]);
           if (id(air_concern).state != concern) id(air_concern).publish_state(concern);
 
+  # The board's own lights would drown out the room, so they go dark for about 3 ms
+  - interval: 10s
+    then:
+      - lambda: |-
+          auto &strip = *static_cast<light::AddressableLight *>(id(leds).get_output());
+          const bool blank = strip.is_effect_active();
+          std::array<Color, 4> shown;
+          if (blank) {
+            for (int i = 0; i < 4; i++) shown[i] = strip[i].get();
+            strip.all() = Color::BLACK;
+            delayMicroseconds(500);  // a frame may still be on its way to the LEDs
+            strip.write_state(id(leds));
+            delayMicroseconds(2000);
+          }
+          id(ambient_light).update();
+          if (blank) {
+            for (int i = 0; i < 4; i++) strip[i] = shown[i];
+            strip.write_state(id(leds));
+          }
+
+          // A minute of light proves that there is a sensor
+          static int lit_readings = 0;
+          lit_readings = id(ambient_light).state >= 5 ? lit_readings + 1 : 0;
+          if (lit_readings >= 6) id(light_sensor_works) = true;
+
 # On unless switched off, and showing the air quality unless another colour is picked:
 #
 #   white sweep       just got power
@@ -206,6 +236,10 @@ interval:
 #   yellow            fair
 #   orange            poor
 #   red, pulsing      bad; the pulse also tells it apart for the colour-blind
+#
+# With a light sensor they follow the room, from a faint glow in the dark up to the
+# brightness set in Home Assistant. The sensor's datasheet puts 10 lux at 7%, 50 lux
+# at 24% and 100 lux at 39%.
 light:
   - platform: esp32_rmt_led_strip
     id: leds
@@ -248,12 +282,26 @@ light:
 
             const Shade &shade = wifi::global_wifi_component->has_sta() ? AIR[id(air_level)] : SETUP;
             const float wave = 0.5f - 0.5f * cosf(now % 4000 * 2.0f * float(M_PI) / 4000);
-            const float strength = shade.low + (shade.high - shade.low) * wave;
+            const float brightness = std::max(id(leds).current_values.get_brightness(), 0.01f);
+
+            // Eyes judge light by ratio, hence the logarithm: 1% is dark, 40% a bright room
+            static float room = 1.0f;
+            float room_now = 1.0f;
+            if (id(light_sensor_works) && id(ambient_light).has_state()) {
+              const float darkest = std::min(0.35f / brightness, 1.0f);
+              const float light = clamp(logf(std::max(id(ambient_light).state, 1.0f)) / logf(40.0f), 0.0f, 1.0f);
+              room_now = darkest + (1.0f - darkest) * light;
+            }
+            room = initial_run ? room_now : room + (room_now - room) * 0.004f;  // over about 20 seconds
+
+            const float strength = (shade.low + (shade.high - shade.low) * wave) * room;
             // Fade to a new colour over about two seconds
             red += (shade.red * strength - red) * 0.06f;
             green += (shade.green * strength - green) * 0.06f;
             blue += (shade.blue * strength - blue) * 0.06f;
-            it.all() = Color(red * 255, green * 255, blue * 255);
+            // The faintest green the LEDs can show, without which dim orange looks red
+            const float trace = shade.red > 0 && shade.green > 0 ? std::min(0.115f / brightness, red) : 0.0f;
+            it.all() = Color(red * 255, std::max(green, trace) * 255, blue * 255);
 
 output:
   - platform: gpio

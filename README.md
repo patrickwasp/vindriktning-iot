@@ -32,6 +32,12 @@ The worst reading sets the colour, so good humidity can't hide smoke. A dim whit
 is no reading yet. Home Assistant also gets a score from 0 to 100 (100 is clean) and the main concern,
 such as "Stuffy air (CO2)". Dim the lights or switch them off there with **Air quality light**.
 
+On a board with a light sensor, the lights also follow the room: a faint glow in the dark, up to the
+brightness you set in Home Assistant when it's bright. This starts by itself after a minute of light.
+
+The board warms its own sensor by about 7 °C, which the firmware takes off. That was measured on one
+board, so if a thermometer beside yours disagrees, change `temperature_offset`.
+
 1000 ppm is [Health Canada's limit for CO2 in homes](https://www.canada.ca/en/health-canada/services/publications/healthy-living/residential-indoor-air-quality-guidelines-carbon-dioxide.html),
 and 15 µg/m³ is the World Health Organization's 24-hour guideline for PM2.5. The PM2.5 lines at 30 and
 60 are where British Columbia's smoke index turns to moderate and high risk.
