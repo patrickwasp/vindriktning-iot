@@ -70,7 +70,7 @@ sensor:
       id: humidity
       name: Humidity
       filters: *forget_old_readings
-    update_interval: 30s
+    update_interval: 10s  # the SCD30 is also slower to follow a change when read less often
 
   - platform: pm1006
     id: pm25_sensor
