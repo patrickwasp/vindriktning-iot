@@ -7,8 +7,8 @@
 # No secrets in here: Wi-Fi is set from a phone or Home Assistant, and Home
 # Assistant sets the API encryption key the first time it connects.
 #
-# The PM2.5 sensor is left out: Q2 on the first PCB revision ties GPIO15 (TX2) to
-# GPIO14 (RX2) instead of level-shifting them to the sensor on J1.
+# The PM2.5 sensor counts as soon as it answers. It can't on a first revision board
+# until Q2 is fixed (docs/pm25-bodge.png), so there PM2.5 stays unknown.
 
 esphome:
   name: vindriktning-iot
@@ -17,10 +17,6 @@ esphome:
   min_version: 2026.12.2
   includes:
     - <esp_system.h>
-  on_boot:
-    priority: -100  # once the LEDs and Wi-Fi are set up
-    then:
-      - script.execute: startup_lights
 
 esp32:
   variant: ESP32C6
@@ -51,19 +47,53 @@ i2c:
   frequency: 50kHz  # Sensirion recommends 50 kHz or less for the SCD30
   timeout: 13ms     # the most the ESP32-C6 allows; the SCD30 stretches the clock
 
+uart:
+  id: pm25_uart
+  rx_pin: GPIO14
+  tx_pin: GPIO15
+  baud_rate: 9600
+
 sensor:
   - platform: scd30
     id: scd30_sensor
     co2:
       id: co2
       name: CO2
+      filters: &forget_old_readings
+        - timeout:
+            timeout: 5min
+            value: nan
     temperature:
       id: temperature
       name: Temperature
     humidity:
       id: humidity
       name: Humidity
+      filters: *forget_old_readings
     update_interval: 30s
+
+  - platform: pm1006
+    id: pm25_sensor
+    uart_id: pm25_uart
+    pm_2_5:
+      id: pm25
+      name: PM2.5
+      filters:
+        - sliding_window_moving_average:  # 5 minutes; single readings jump around
+            window_size: 10
+            send_every: 1
+        - timeout:
+            timeout: 5min
+            value: nan
+    update_interval: 30s
+
+  - platform: template
+    id: air_score
+    name: Air quality score
+    icon: mdi:gauge
+    accuracy_decimals: 0
+    state_class: measurement
+    update_interval: never
 
   # Phototransistor to ground with a 10k pull-up: more light, lower voltage.
   - platform: adc
@@ -82,81 +112,148 @@ sensor:
           min_value: 0
           max_value: 100
 
+text_sensor:
+  - platform: template
+    id: air_rating
+    name: Air quality
+    icon: mdi:air-filter
+    update_interval: never
+
+  - platform: template
+    id: air_concern
+    name: Main concern
+    icon: mdi:alert-circle-outline
+    update_interval: never
+
+globals:
+  - id: air_level  # 0 no reading yet, 1 good, 2 fair, 3 poor, 4 bad
+    type: int
+    initial_value: "0"
+
+# Air quality score: 100 is clean, 0 is as bad as it gets. Each reading gets its own
+# score and the worst one counts, as in outdoor air quality indexes: an average would
+# let good humidity hide smoke. 75, 50 and 25 are where the lights change colour.
+#
+#   CO2       1000 ppm is Health Canada's limit for homes (24 h average)
+#   PM2.5     15 ug/m3 is the WHO's 24 h guideline; 30 and 60 are where British Columbia's
+#             smoke index (AQHI-Plus) turns to moderate and to high risk
+#   Humidity  30-50% is Health Canada's range. Dry air alone never gets past yellow and
+#             damp air never past orange, since neither is urgent.
+#
+# Temperature is left out: the board warms its own sensor.
+interval:
+  - interval: 5s
+    then:
+      - lambda: |-
+          struct Point { float reading, score; };
+          auto score_of = [](float reading, std::initializer_list<Point> points) -> float {
+            const Point *before = points.begin();
+            if (reading <= before->reading) return before->score;
+            for (const Point *point = before + 1; point != points.end(); before = point++) {
+              if (reading <= point->reading)
+                return before->score + (point->score - before->score) *
+                    (reading - before->reading) / (point->reading - before->reading);
+            }
+            return before->score;
+          };
+
+          float score = NAN;
+          const char *concern = "None";
+          auto count = [&](float its_score, const char *its_concern) {
+            if (std::isnan(score) || its_score < score) {
+              score = its_score;
+              concern = its_concern;
+            }
+          };
+          const float co2_ppm = id(co2).state;
+          const float pm25_ug = id(pm25).state;
+          const float humidity_pct = id(humidity).state;
+          if (co2_ppm > 0)  // the SCD30 can start with a reading of 0
+            count(score_of(co2_ppm, {{600, 100}, {1000, 75}, {1500, 50}, {2000, 25}, {5000, 0}}), "Stuffy air (CO2)");
+          if (pm25_ug >= 0)
+            count(score_of(pm25_ug, {{5, 100}, {15, 75}, {30, 50}, {60, 25}, {150, 0}}), "Smoke or dust (PM2.5)");
+          if (humidity_pct > 0 && humidity_pct < 40)
+            count(score_of(humidity_pct, {{10, 50}, {20, 75}, {30, 100}}), "Dry air");
+          if (humidity_pct >= 40)
+            count(score_of(humidity_pct, {{50, 100}, {60, 75}, {70, 50}, {80, 30}}), "Damp air");
+
+          // Worse shows at once. Better has to clear the line by 3 points, so that the
+          // lights don't flip back and forth on it.
+          auto level_of = [](float score) { return score >= 75 ? 1 : score >= 50 ? 2 : score >= 25 ? 3 : 4; };
+          int &level = id(air_level);
+          if (std::isnan(score)) {
+            level = 0;
+          } else if (level == 0) {
+            level = level_of(score);
+          } else {
+            level = std::max(level_of(score), std::min(level, level_of(score - 3)));
+          }
+
+          static const char *const RATINGS[] = {"Unknown", "Good", "Fair", "Poor", "Bad"};
+          if (level < 2) concern = "None";
+          score = std::round(score);
+          if (score != id(air_score).state && !(std::isnan(score) && std::isnan(id(air_score).state)))
+            id(air_score).publish_state(score);
+          if (id(air_rating).state != RATINGS[level]) id(air_rating).publish_state(RATINGS[level]);
+          if (id(air_concern).state != concern) id(air_concern).publish_state(concern);
+
+# On unless switched off, and showing the air quality unless another colour is picked:
+#
+#   white sweep       just got power
+#   blue pulse        waiting for Wi-Fi to be set up
+#   dim white pulse   no reading yet
+#   green             good
+#   yellow            fair
+#   orange            poor
+#   red, pulsing      bad; the pulse also tells it apart for the colour-blind
 light:
   - platform: esp32_rmt_led_strip
     id: leds
-    name: LEDs
+    name: Air quality light
     pin: GPIO5
     num_leds: 4
     chipset: WS2812
     channel_colors: GRB
-    restore_mode: RESTORE_DEFAULT_OFF
+    restore_mode: RESTORE_DEFAULT_ON
+    initial_state:
+      effect: Air quality
+    resume_effect: true  # also after it was switched off and on again
+    effects:
+      - addressable_lambda:
+          name: Air quality
+          update_interval: 40ms
+          lambda: |-
+            struct Shade { float red, green, blue, low, high; };  // pulses from low to high
+            static const Shade SETUP = {0.0f, 0.0f, 1.0f, 0.25f, 0.7f};
+            static const Shade AIR[] = {
+                {1.0f, 1.0f, 1.0f, 0.2f, 0.4f},
+                {0.0f, 1.0f, 0.0f, 0.6f, 0.6f},
+                {1.0f, 0.8f, 0.0f, 0.75f, 0.75f},
+                {1.0f, 0.45f, 0.0f, 0.9f, 0.9f},
+                {1.0f, 0.0f, 0.0f, 0.6f, 1.0f},
+            };
+            static float red = 0, green = 0, blue = 0;
+            const uint32_t now = millis();
 
-# Sign of life: a green sweep from the USB end up when it gets power, then a slow
-# blue pulse until Wi-Fi is set up. Nothing here is saved, so the LEDs go back to
-# the state they had before.
-globals:
-  - id: leds_before
-    type: light::LightColorValues
+            // Not after ESPHome's own restarts, such as when Home Assistant is away
+            static const auto RESET = esp_reset_reason();
+            static const bool GOT_POWER = RESET == ESP_RST_POWERON || RESET == ESP_RST_USB;
+            static const uint32_t STARTED = now;
+            if (GOT_POWER && now - STARTED < 1600) {
+              for (int i = 0; i < it.size(); i++)  // from the USB end up
+                it[i] = now - STARTED >= 200u * i ? Color(150, 150, 150) : Color::BLACK;
+              red = green = blue = 0.6f;
+              return;
+            }
 
-script:
-  - id: startup_lights
-    then:
-      - lambda: id(leds_before) = id(leds).remote_values;
-      - if:
-          condition:
-            # Not after ESPHome's own restarts, such as when Home Assistant is away
-            lambda: |-
-              const auto reason = esp_reset_reason();
-              return reason == ESP_RST_POWERON || reason == ESP_RST_USB;
-          then:
-            - lambda: |-
-                // On but black, so each LED can then be lit by itself
-                auto call = id(leds).turn_on();
-                call.set_brightness(0.7f);
-                call.set_color_brightness(0.0f);
-                call.set_transition_length(0);
-                call.set_save(false);
-                call.perform();
-            - delay: 100ms
-            - repeat:
-                count: 4
-                then:
-                  - light.addressable_set:
-                      id: leds
-                      range_from: !lambda return iteration;
-                      range_to: !lambda return iteration;
-                      color_brightness: 100%
-                      red: 0%
-                      green: 100%
-                      blue: 0%
-                  - delay: 200ms
-            - delay: 600ms
-      - while:
-          condition:
-            lambda: return !wifi::global_wifi_component->has_sta();
-          then:
-            - lambda: |-
-                static bool bright = false;
-                bright = !bright;
-                auto call = id(leds).turn_on();
-                call.set_rgb(0, 0, 1);
-                call.set_color_brightness(1.0f);
-                call.set_brightness(bright ? 0.7f : 0.25f);
-                call.set_transition_length(1500);
-                call.set_save(false);
-                call.perform();
-            - delay: 1600ms
-      - lambda: |-
-          const auto &before = id(leds_before);
-          auto call = id(leds).make_call();
-          call.set_state(before.is_on());
-          call.set_brightness(before.get_brightness());
-          call.set_color_brightness(before.get_color_brightness());
-          call.set_rgb(before.get_red(), before.get_green(), before.get_blue());
-          call.set_transition_length(500);
-          call.set_save(false);
-          call.perform();
+            const Shade &shade = wifi::global_wifi_component->has_sta() ? AIR[id(air_level)] : SETUP;
+            const float wave = 0.5f - 0.5f * cosf(now % 4000 * 2.0f * float(M_PI) / 4000);
+            const float strength = shade.low + (shade.high - shade.low) * wave;
+            // Fade to a new colour over about two seconds
+            red += (shade.red * strength - red) * 0.06f;
+            green += (shade.green * strength - green) * 0.06f;
+            blue += (shade.blue * strength - blue) * 0.06f;
+            it.all() = Color(red * 255, green * 255, blue * 255);
 
 output:
   - platform: gpio
